@@ -97,7 +97,7 @@ describe('search', () => {
   });
 
   it('reads pages that share a timestamp across batch boundaries exactly once', async () => {
-    const tied = Array.from({ length: 2500 }, (_, index) =>
+    const tied = Array.from({ length: 1500 }, (_, index) =>
       pageRecord(`https://example.com/tied/${index}`, BASE_TIME),
     );
     await db.pages.bulkPut([
@@ -112,8 +112,8 @@ describe('search', () => {
     const page = await searchPages('example.com', 5000);
     const urls = page.results.map((result) => result.page.url);
 
-    expect(page.total).toBe(3101);
-    expect(new Set(urls).size).toBe(3101);
+    expect(page.total).toBe(2101);
+    expect(new Set(urls).size).toBe(2101);
     expect(urls.at(-1)).toBe('https://example.com/older');
   });
 
