@@ -31,7 +31,9 @@ export function SearchResults({
           <h1>「{query}」の検索結果</h1>
           <span>
             {loading
-              ? '検索中…'
+              ? total > 0
+                ? `${formatCount(total)}件（検索中…）`
+                : '検索中…'
               : truncated
                 ? `${formatCount(total)}件以上（上位${formatCount(results.length)}件を表示）`
                 : `${formatCount(total)}件`}

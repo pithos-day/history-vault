@@ -15,7 +15,13 @@ export interface SearchPage {
   truncated: boolean;
 }
 
+interface SearchOptions {
+  signal?: AbortSignal;
+  onProgress?: (page: SearchPage) => void;
+}
+
 const SEARCH_RESULT_LIMIT = 500;
+const SCAN_BATCH_SIZE = 1000;
 
 export function normalizeSearchText(value: string): string {
   return value.normalize('NFKC').toLocaleLowerCase('ja-JP');
@@ -55,7 +61,11 @@ export function parseSearchQuery(query: string): ParsedSearch {
   return { terms, site, after, before };
 }
 
-export async function searchPages(query: string, limit = SEARCH_RESULT_LIMIT): Promise<SearchPage> {
+export async function searchPages(
+  query: string,
+  limit = SEARCH_RESULT_LIMIT,
+  { signal, onProgress }: SearchOptions = {},
+): Promise<SearchPage> {
   const parsed = parseSearchQuery(query);
   if (
     parsed.terms.length === 0 &&
@@ -66,24 +76,68 @@ export async function searchPages(query: string, limit = SEARCH_RESULT_LIMIT): P
     return { results: [], total: 0, truncated: false };
   }
 
-  const pages = await db.pages.toArray();
-  const results: SearchResult[] = [];
+  const collected: SearchResult[] = [];
+  let results: SearchResult[] = [];
+  let total = 0;
+  let cursor: number | undefined;
+  let seenAtCursor = 0;
 
-  for (const page of pages) {
-    if (!matchesPage(page, parsed)) continue;
-    results.push({
-      page,
-      latestVisitTime: page.lastVisitTime,
-      count: page.visitCount,
-    });
+  while (!signal?.aborted) {
+    const batch = await readBatch(parsed, cursor, seenAtCursor);
+    if (signal?.aborted) break;
+
+    const totalBefore = total;
+    for (const page of batch) {
+      if (!matchesPage(page, parsed)) continue;
+      total += 1;
+      if (collected.length < limit) {
+        collected.push({
+          page,
+          latestVisitTime: page.lastVisitTime,
+          count: page.visitCount,
+        });
+      }
+    }
+
+    // Keep the array identity once the limit is reached so that count-only
+    // updates do not make the list regroup its rows.
+    if (collected.length !== results.length) results = [...collected];
+    if (total !== totalBefore) onProgress?.({ results, total, truncated: total > limit });
+
+    const oldest = batch[batch.length - 1]?.lastVisitTime;
+    if (oldest === undefined || batch.length < SCAN_BATCH_SIZE) break;
+
+    const tied = batch.filter((page) => page.lastVisitTime === oldest).length;
+    seenAtCursor = oldest === cursor ? seenAtCursor + tied : tied;
+    cursor = oldest;
   }
 
-  results.sort((left, right) => right.latestVisitTime - left.latestVisitTime);
-  return {
-    results: results.slice(0, limit),
-    total: results.length,
-    truncated: results.length > limit,
-  };
+  return { results, total, truncated: total > limit };
+}
+
+/**
+ * Reads one newest-first batch in its own short transaction, so a full scan
+ * does not hold back vault writes. A batch can end among pages that share a
+ * timestamp, so the next one resumes at that timestamp and skips those it has
+ * already read.
+ */
+function readBatch(
+  parsed: ParsedSearch,
+  cursor: number | undefined,
+  seenAtCursor: number,
+): Promise<PageRecord[]> {
+  return db.pages
+    .where('lastVisitTime')
+    .between(
+      parsed.after ?? -Infinity,
+      cursor ?? parsed.before ?? Infinity,
+      true,
+      cursor !== undefined,
+    )
+    .reverse()
+    .offset(seenAtCursor)
+    .limit(SCAN_BATCH_SIZE)
+    .toArray();
 }
 
 function matchesPage(page: PageRecord, parsed: ParsedSearch): boolean {
